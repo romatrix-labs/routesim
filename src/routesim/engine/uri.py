@@ -43,7 +43,7 @@ def percent_decode(path: str) -> Optional[str]:
     return "".join(out)
 
 
-def normalize(path: str) -> tuple[Optional[str], str]:
+def normalize(path: str, merge_slashes: bool = True) -> tuple[Optional[str], str]:
     """Return (normalized_path, reason).
 
     normalized_path is None if the URI is invalid (caller should emit 400);
@@ -57,9 +57,9 @@ def normalize(path: str) -> tuple[Optional[str], str]:
 
     trailing = decoded.endswith(("/", "/.", "/..")) or decoded in (".", "..")
     stack: list[str] = []
-    for seg in decoded.split("/"):
-        if seg in ("", "."):
-            continue  # merge slashes / drop single-dot
+    for seg in decoded.split("/")[1:]:
+        if seg == "." or (seg == "" and merge_slashes):
+            continue  # drop single-dot; merge slashes unless `merge_slashes off`
         if seg == "..":
             if not stack:
                 return None, "path traversal above root"
@@ -68,7 +68,7 @@ def normalize(path: str) -> tuple[Optional[str], str]:
             stack.append(seg)
 
     normalized = "/" + "/".join(stack)
-    if trailing and normalized != "/":
+    if trailing and not normalized.endswith("/"):
         normalized += "/"
 
     changed = normalized != path

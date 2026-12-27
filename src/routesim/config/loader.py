@@ -15,11 +15,14 @@ import tempfile
 
 import crossplane
 
+from .pcre import PcreError, PcreSyntaxError
 from .model import (
     Config,
+    GeoBlock,
     Listen,
     Location,
     LocationKind,
+    Refusal,
     MapBlock,
     MapEntry,
     Server,
@@ -34,15 +37,160 @@ class ConfigError(Exception):
     """Raised when crossplane cannot parse the config at all."""
 
 
-def load_file(path: str) -> Config:
+class MissingIncludeError(ConfigError):
+    """The config is otherwise fine, but files it includes are not here."""
+
+    def __init__(self, names: list[str]):
+        self.names = list(dict.fromkeys(names))
+        super().__init__(
+            "included file not found: " + ", ".join(self.names)
+            + " (its directives could change routing, so it is not skipped by default)")
+
+
+#: Files nginx or its Debian package ships. They set MIME types and pass
+#: request metadata upstream; none can hold a location, rewrite or return in
+#: its stock form, so a repository that leaves them out can still be simulated.
+STOCK_INCLUDES = frozenset({
+    "mime.types", "fastcgi_params", "fastcgi.conf", "uwsgi_params",
+    "scgi_params", "proxy_params",
+})
+
+_MISSING_RE = re.compile(r"^\[Errno 2\] .*?: (?P<q>['\"])(?P<path>.*)(?P=q)$")
+
+
+def _split_missing(errors: list[dict]) -> tuple:
+    """(paths of missing includes, every other error)."""
+    missing, other = [], []
+    for e in errors:
+        m = _MISSING_RE.match(str(e.get("error", "")))
+        if m:
+            missing.append(m.group("path"))
+        else:
+            other.append(e)
+    return missing, other
+
+
+def load_file(path: str, allow_missing_includes: bool = False) -> Config:
+    """Load a config. A missing stock include (`mime.types`) is recorded in
+    `Config.missing_includes`; any other raises MissingIncludeError unless
+    `allow_missing_includes` is set, in which case it is recorded too."""
     payload = crossplane.parse(path, combine=True, comments=False)
+    missing: list[str] = []
     if payload.get("status") != "ok":
-        errors = payload.get("errors", [])
+        missing, errors = _split_missing(payload.get("errors", []))
+        if not errors and missing and os.path.exists(path):
+            unknown = [m for m in missing if os.path.basename(m) not in STOCK_INCLUDES]
+            if unknown and not allow_missing_includes:
+                raise MissingIncludeError(unknown)
+        else:
+            errors = payload.get("errors", [])
+            missing = []
+    else:
+        errors = []
+    if errors or (payload.get("status") != "ok" and not missing):
         msg = "; ".join(f"{e.get('file')}:{e.get('line')} {e.get('error')}" for e in errors)
         raise ConfigError(msg or "crossplane failed to parse config")
     # With combine=True the first config entry holds the fully-included tree.
     parsed = payload["config"][0]["parsed"]
-    return _build(parsed)
+    refusals: list[Refusal] = []
+    with open(path, "rb") as fh:
+        if fh.read(3) == b"\xef\xbb\xbf":
+            refusals.append(Refusal(
+                "bom", 1, "the file starts with a UTF-8 byte-order mark, which "
+                "nginx reads as part of the first directive"))
+    _validate(parsed, refusals)
+    cfg = _build(parsed)
+    cfg.refusals[:0] = refusals
+    # As written where possible: an absolute form would make the same include
+    # look different in two copies of a config.
+    here = os.path.dirname(path)
+    cfg.missing_includes = [
+        os.path.relpath(m, here) if here and m.startswith(here + os.sep) else m
+        for m in missing]
+    return cfg
+
+
+#: nginx's configuration parser refuses any single token this long.
+_MAX_TOKEN = 4094
+
+
+def _validate(nodes: list[dict], out: list[Refusal]) -> None:
+    """Reject configs that nginx itself refuses to load.
+
+    Simulating a config nginx would not start with produces confident answers
+    about traffic that can never flow, and lets a broken change pass CI. Every
+    rule here was checked against ``nginx -t`` (1.28.3); see
+    tests/test_config_validation.py.
+    """
+    seen: dict[str, int] = {}
+    for node in nodes:
+        d = node.get("directive", "")
+        args = node.get("args", [])
+        line = node.get("line", 0)
+        for a in args:
+            if len(a) > _MAX_TOKEN:
+                out.append(Refusal("token", line, f"a {len(a)}-character parameter to "
+                                   f"{d!r} is longer than nginx accepts (\"too long parameter\")"))
+        if d == "location" and args:
+            if args[0] in ("=", "^~") and len(args) > 1:
+                key = ("=" if args[0] == "=" else "") + args[1]
+            elif args[0] in ("~", "~*") or args[0].startswith("@"):
+                key = None   # nginx allows duplicate regex and named locations
+            else:
+                key = args[0]
+            if key is not None:
+                if key in seen:
+                    out.append(Refusal(
+                        "duplicate-location", line,
+                        f"duplicate location {key.lstrip('=')!r} "
+                        f"(first defined on line {seen[key]})"))
+                else:
+                    seen[key] = line
+        elif d == "return":
+            msg = _check_return(args)
+            if msg:
+                out.append(Refusal("return", line, msg))
+        elif d == "listen" and args:
+            msg = _check_listen(args[0])
+            if msg:
+                out.append(Refusal("listen", line, msg))
+        elif d == "upstream" and not any(
+            c.get("directive") == "server" for c in node.get("block", [])
+        ):
+            out.append(Refusal("upstream", line, f"upstream {(args or ['?'])[0]!r} "
+                               "has no servers inside it"))
+        if "block" in node:
+            _validate(node["block"], out)
+
+
+def _check_return(args: list[str]) -> str:
+    if not args or len(args) > 2:
+        return f"\"return\" takes 1 or 2 arguments, not {len(args)}"
+    code = args[0]
+    if code.isdigit():
+        return f"invalid return code {code!r}" if int(code) > 999 else ""
+    if len(args) == 1 and (code.startswith(("http://", "https://")) or code.startswith("$")):
+        return ""   # `return URL;` -- a 302 redirect
+    return f"invalid return code {code!r}"
+
+
+def _check_listen(spec: str) -> str:
+    if spec.startswith("unix:"):
+        return ""
+    m = re.match(r"^\[[^\]]*\](?::(.*))?$", spec)
+    if m:
+        port = m.group(1)
+    elif ":" in spec:
+        port = spec.rpartition(":")[2]
+    elif spec.isdigit():
+        port = spec
+    else:
+        return ""   # bare address, port 80
+    if port is None:
+        return ""
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        return f"invalid port in {spec!r} of the \"listen\" directive"
+    return ""
 
 
 def load_string(text: str) -> Config:
@@ -60,6 +208,7 @@ def load_string(text: str) -> Config:
 
 def _build(parsed: list[dict]) -> Config:
     cfg = Config()
+    cfg.other_blocks = [n for n in parsed if n["directive"] in ("stream", "mail")]
     # Walk to the http {} block; also tolerate directives placed at top level
     # (some harvested configs are fragments without the http wrapper).
     http_block = _find_http(parsed)
@@ -74,6 +223,8 @@ def _build(parsed: list[dict]) -> Config:
             cfg.upstreams[up.name] = up
         elif directive == "map":
             cfg.maps.append(_build_map(node))
+        elif directive == "geo":
+            cfg.geos.append(_build_geo(node))
         else:
             cfg.http_directives.append(node)
     return cfg
@@ -165,12 +316,17 @@ def _build_location(node: dict, cfg: Config) -> Location:
             children=children,
             line=node.get("line", 0),
         )
-    except re.error as exc:
-        # nginx accepts some PCRE that Python's re rejects; keep the location
-        # as a non-matching regex so the rest of the config still simulates.
-        cfg.warnings.append(
-            f"line {node.get('line')}: unsupported regex {pattern!r}: {exc}"
-        )
+    except PcreError as exc:
+        if isinstance(exc, PcreSyntaxError):
+            cfg.refusals.append(Refusal(
+                "regex", node.get("line", 0),
+                f"regex {pattern!r} does not compile (pcre2_compile failed: {exc})"))
+        else:
+            # nginx accepts some PCRE that Python's re cannot express; keep the
+            # location as a non-matching regex so the rest still simulates.
+            cfg.warnings.append(
+                f"line {node.get('line')}: unsupported regex {pattern!r}: {exc}"
+            )
         loc = Location(
             kind=LocationKind.PREFIX,
             pattern="\x00__unmatchable__",
@@ -203,6 +359,29 @@ def _parse_upstream_server(args: list[str]) -> UpstreamServer:
         elif token == "backup":
             us.backup = True
     return us
+
+
+def _build_geo(node: dict) -> GeoBlock:
+    args = node.get("args", [])
+    geo = GeoBlock(variable=args[-1] if args else "")
+    whole_internet = None
+    for child in node.get("block", []):
+        key = child["directive"]
+        if key in ("ranges", "proxy", "proxy_recursive", "delete"):
+            continue
+        value = (child.get("args") or [""])[0]
+        geo.values.append(value)
+        geo.entries.append((key, value))
+        if key == "default":
+            geo.default = value
+        elif key == "0.0.0.0/0":
+            whole_internet = value
+    # Measured on 1.24.0: 0.0.0.0/0 and `default` are the same slot, and the
+    # one written as a network wins.
+    if whole_internet is not None:
+        geo.default = whole_internet
+    geo.values = sorted({geo.default, *geo.values})
+    return geo
 
 
 def _build_map(node: dict) -> MapBlock:

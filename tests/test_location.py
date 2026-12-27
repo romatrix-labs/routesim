@@ -17,7 +17,6 @@ http {
     location ~ \\.php$ { return 200 "php"; }
     location ~ ^/first/ { return 200 "first-regex"; }
     location ~ ^/first/sub { return 200 "second-regex"; }
-    location /images/ { return 200 "prefix-images"; }
     location /docs/ { return 200 "docs"; }
     location / { return 200 "root"; }
   }

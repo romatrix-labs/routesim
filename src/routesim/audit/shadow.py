@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..config.model import Config, Location, LocationKind, Server
-from ..engine.location import match_location
+from ..engine.location import _index_for, match_location
 from .sampler import synthesize
 
 
@@ -51,6 +51,14 @@ class Finding:
 
 def audit_config(config: Config) -> list[Finding]:
     findings: list[Finding] = []
+    # Reasons nginx would not start come first: nothing else matters until
+    # they are fixed. Duplicate locations are reported per server below.
+    for r in getattr(config, "refusals", []):
+        if r.kind != "duplicate-location":
+            findings.append(Finding(
+                kind="nginx-refuses", severity="error", server_line=r.line,
+                location=f"line {r.line}", message=f"nginx will not start: {r.message}",
+            ))
     for server in config.servers:
         findings.extend(_audit_server(server))
     return findings
@@ -76,14 +84,19 @@ def _audit_server(server: Server) -> list[Finding]:
     seen: dict[tuple, Location] = {}
     dead: set[int] = set()
     for loc in locations:
-        key = (loc.kind, loc.pattern)
+        # nginx keeps plain-prefix and ^~ locations in one tree, so
+        # `location ^~ /x` and `location /x` collide just like two `/x`.
+        kind = LocationKind.PREFIX if loc.kind is LocationKind.PREFIX_PRIORITY else loc.kind
+        key = (kind, loc.pattern)
         if key in seen:
             dead.add(id(loc))
+            fatal = not loc.kind.is_regex and loc.kind is not LocationKind.NAMED
             findings.append(Finding(
                 kind="duplicate", severity="error", server_line=server.line,
                 location=loc.label,
-                message=f"duplicate of the location at line {seen[key].line}; "
-                        "the later block is dead",
+                message=(f"duplicate of the location at line {seen[key].line}; "
+                         + ("nginx will not start (\"duplicate location\")" if fatal
+                            else "the later block is dead")),
             ))
         else:
             seen[key] = loc
@@ -131,9 +144,9 @@ def _probe_location(loc: Location, all_locs: list[Location], server_line: int) -
     # The root `/` is *expected* to share its space with regex handlers (that's
     # the whole point of a catch-all), so we don't flag it.
     if loc.kind is LocationKind.PREFIX and loc.pattern != "/":
-        for other in all_locs:
-            if not other.kind.is_regex or other.regex is None:
-                continue
+        # the level index already holds just the compiled regexes, in order;
+        # scanning all_locs here made audit quadratic in the location count.
+        for other in _index_for(all_locs).regex:
             probe = _leak_path(loc.pattern, other)
             if probe is None:
                 continue

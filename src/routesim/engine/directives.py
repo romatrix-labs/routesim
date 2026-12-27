@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+from ..config.pcre import PcreError, compile_pcre
 from .variables import Variables
 
 _SCHEME_RE = re.compile(r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*)://")
@@ -138,11 +139,10 @@ def eval_condition(args: list[str], variables: Variables):
             right_v = variables.expand(right)
             return (Cond.TRUE if left != right_v else Cond.FALSE), None, f"{left!r} != {right_v!r}"
         if op in ("~", "~*", "!~", "!~*"):
-            flags = re.IGNORECASE if op.endswith("*") else 0
             negate = op.startswith("!")
             try:
-                pat = re.compile(right, flags)
-            except re.error:
+                pat = compile_pcre(right, op.endswith("*"))
+            except PcreError:
                 return Cond.UNKNOWN, None, f"unsupported regex {right!r}"
             match = pat.search(left)
             hit = bool(match)

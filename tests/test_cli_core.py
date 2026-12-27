@@ -180,3 +180,82 @@ def test_help_shows_every_open_command(capsys):
     for cmd in ("explain", "audit", "equiv", "parse"):
         assert cmd in out
     assert "non-zero" in out                # the CI contract is documented
+
+
+# ---- hostile and mistaken input -------------------------------------------------
+
+import subprocess as _sp
+import sys as _sys
+
+import pytest as _pytest
+
+from routesim.engine.request import RequestSpecError, parse_request
+
+
+@_pytest.mark.parametrize("spec", [
+    "",                       # an unset variable in a CI script
+    "   ",
+    "GET",                    # used to be simulated as a path called "GET"
+    "GET users",              # nginx answers 400
+    "GET /'",                 # unbalanced quote: was a ValueError traceback
+    "GET / --port abc",       # was a ValueError traceback
+    "GET / --port 0",
+    "GET / --port 70000",
+    "GET / -H Host",          # header without a colon was silently dropped
+    "GET / -H",
+    "G@T /",
+])
+def test_malformed_request_specs_are_errors(spec):
+    with _pytest.raises(RequestSpecError):
+        parse_request(spec)
+
+
+@_pytest.mark.parametrize("spec, method, uri", [
+    ("/x", "GET", "/x"),
+    ("get /x", "GET", "/x"),
+    ("POST http://a.example/x?y", "POST", "http://a.example/x?y"),
+    ("-X DELETE /x", "DELETE", "/x"),
+])
+def test_well_formed_shorthand_still_works(spec, method, uri):
+    r = parse_request(spec)
+    assert (r.method, r.uri) == (method, uri)
+
+
+def _run(*args, **kw):
+    return _sp.run([_sys.executable, "-c", "import sys; from routesim.cli_core import main; sys.exit(main(sys.argv[1:]))", *args],
+                   capture_output=True, text=True, **kw)
+
+
+def test_explain_reports_a_bad_request_without_a_traceback(tmp_path):
+    conf = tmp_path / "c.conf"
+    conf.write_text("http { server { listen 80; location / { return 200; } } }")
+    r = _run("explain", "-c", str(conf), "-r", "GET users")
+    assert r.returncode == 2 and "Traceback" not in r.stderr
+    assert "must start with /" in r.stderr
+
+
+@_pytest.mark.parametrize("limit", ["0", "-5", "lots"])
+def test_equiv_refuses_a_limit_that_checks_nothing(tmp_path, limit):
+    conf = tmp_path / "c.conf"
+    conf.write_text("http { server { listen 80; location / { return 200; } } }")
+    r = _run("equiv", str(conf), str(conf), "--limit", limit)
+    assert r.returncode == 2 and "--limit" in r.stderr
+
+
+def test_a_directory_is_not_a_config(tmp_path):
+    r = _run("audit", "-c", str(tmp_path))
+    assert r.returncode == 2 and "is a directory" in r.stderr
+
+
+def test_closing_the_pipe_early_is_not_a_crash(tmp_path):
+    conf = tmp_path / "big.conf"
+    conf.write_text("http { server { listen 80;\n" + "\n".join(
+        f"location /p{i}/ {{ return 200; }}" for i in range(3000)) + "\n} }")
+    p = _sp.Popen([_sys.executable, "-c", "import sys; from routesim.cli_core import main; "
+                   "sys.exit(main(sys.argv[1:]))", "parse", "-c", str(conf)],
+                  stdout=_sp.PIPE, stderr=_sp.PIPE)
+    p.stdout.readline()
+    p.stdout.close()                       # what `| head -1` does
+    err = p.stderr.read().decode()
+    p.wait(timeout=60)
+    assert "Traceback" not in err

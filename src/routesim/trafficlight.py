@@ -66,6 +66,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--verbose", action="store_true",
                         help="every witness and every uncovered edge")
 
+    p_diff.add_argument("--strict", action="store_true",
+                        help="also exit 1 when an edit could not be verified")
+    p_diff.add_argument("--allow-missing-includes", action="store_true",
+                        help="compare even when an included file is not here; "
+                             "each one is named in the report")
+
     p_audit = sub.add_parser("audit", help="find shadowed / unreachable routes")
     p_audit.add_argument("config")
     p_audit.add_argument("--json", action="store_true")

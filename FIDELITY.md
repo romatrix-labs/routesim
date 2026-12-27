@@ -19,6 +19,10 @@ The second row is the one to ask about, and §3c reports it as a **range**
 cannot model are counted as failures. Read that section before quoting either
 number.
 
+**Latest:** the adversarial pass of 6 December 2026 (§3g) found and fixed
+eight engine defects that no corpus above could reach, then re-measured
+everything with a stricter harness: 100% on all of it.
+
 Generated configs measure self-consistency with nginx across combinations
 nobody would hand-write; only the harvested corpus measures configs people
 actually deploy. Getting there took five engine defects — none of which the
@@ -588,6 +592,62 @@ and now uses the pid file and free ports as well.
    leaves no trace and is still measured. None of these decide routing. Of the
    numbers above, only the harvested corpus moved, and only upward: 5 configs
    that had failed to start on a log or cache directive are now measured.
+
+## 3g. Adversarial pass: the blind spots of a self-generated corpus
+
+**Measured 6 December 2026 against nginx 1.28.3 / PCRE2 10.47.** Every corpus
+above draws its requests from the engine's own reading of the config, so a
+construct the engine silently drops produces no probes and no
+disagreements. This pass attacked that from outside: hand-written edge
+configs, random PCRE, every HTTP method, hostile and extreme input, and size.
+It found eight engine defects and three harness defects. All are fixed,
+each has a regression test, and each fix was checked against nginx.
+
+### Engine defects
+
+| # | Defect | Effect | Test |
+|---|---|---|---|
+| 1 | **`(?<name>...)` not understood.** Patterns went to Python `re` untranslated; the named-capture syntax nginx documents raised and the block was dropped with a warning | every location, `server_name`, `map` entry, `if` and `rewrite` written that way never matched -- `regex-heavy.conf` in the curated corpus had one, unprobed | `test_pcre.py` |
+| 2 | Named captures were cleared by any later regex | nginx keeps them as variables; found in a harvested config once (1) was fixed | `test_pcre.py` |
+| 3 | `map` values with variables or captures were returned as literal text | `~^(?<t>\w+)\.app $t;` gave `$t`; also nginx's two-pass length quirk, where a map evaluated mid-string truncates the result, is reproduced (nginx overruns its own buffer there and has also been seen answering 500; the live test leaves that case out) | `test_pcre.py` |
+| 4 | Configs nginx refuses to load were simulated: duplicate locations (including `^~ /x` + `/x`), bad return codes, bad ports, empty upstreams, invalid regexes, over-long tokens, a BOM | an `equiv` gate could pass a change that fails `nginx -t` at reload. Now `explain`, `parse` and `equiv` stop with exit 2 and `audit` reports them | `test_config_validation.py` |
+| 5 | `rewrite` replacement with its own `?args` dropped the request's arguments | nginx appends them: `?q=2&orig=1` | `test_args_and_slashes.py` |
+| 6 | `merge_slashes off` was ignored | `/a//b` was routed as `/a/b` | `test_args_and_slashes.py` |
+| 7 | Location matching and server selection scanned every candidate per request | `audit` on 20,000 locations never finished (now 1 s); `equiv` on 5,000 servers took 26 s (now 1 s) | `test_scale.py` |
+| 8 | `equiv` filled its request limit with probes for unchanged locations | one edited block in a 20,000-location config: "no divergences", exit 0. Changed blocks are now probed first | `test_scale.py` |
+
+Also fixed: malformed `-r` request specs (empty, no leading `/`, bad port,
+unbalanced quote) were either guessed at or crashed; `--limit 0` ran nothing
+and passed; `| head` on large output printed a traceback.
+
+### Harness defects
+
+1. **`return` bodies were compared as substrings**, so a predicted `uri=/`
+   "agreed" with nginx's `uri=//`. Bodies are now compared exactly. This is
+   what hid defect 6.
+2. `return 444` (close the connection) was counted as a transport error
+   instead of agreement.
+3. HEAD has no body and the echo backend answered unknown methods (PROPFIND,
+   PURGE) with its own 501, so both looked like disagreements. The echo
+   backend now answers every method and reports the forwarded URI in a header.
+
+### Re-measured with the exact-body harness
+
+| Corpus | Comparable | Agreement |
+|---|---|---|
+| Harvested real-world configs | 3,297 over 128 configs | **100%** |
+| Fuzzer, seed 0 / seed 7 (300 configs each) | 21,443 / 20,832 | **100% / 100%** |
+| Curated + examples × 58 hostile paths | 9,056 | **100%** |
+| Curated + examples × HEAD/POST/DELETE/OPTIONS/PROPFIND | 15,192 | **100%** |
+| Hand-written PCRE features × 45 subjects, `~` and `~*` | 4,050 | **100%** |
+| 1,200 random PCRE patterns: valid/invalid verdict vs `nginx -t` | 1,199 / 1,200 | 99.9% |
+| ... and matching for the valid ones | 27,999 | **100%** |
+
+The one random pattern misjudged contains both an unsupported construct and a
+syntax error; Python reports the first, PCRE2 the second, so routesim warns
+instead of refusing. Valid PCRE that Python cannot express -- recursion,
+`\K`, `\p{..}`, `(*VERB)` -- still produces a warning and a location that
+never matches, as before.
 
 ## 4. What this number does not cover
 

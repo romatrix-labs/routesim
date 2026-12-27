@@ -11,6 +11,7 @@ roughly what you'd type at the shell::
 
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field
 
@@ -61,9 +62,23 @@ class Request:
         )
 
 
+class RequestSpecError(ValueError):
+    """The request shorthand does not describe a request nginx would accept."""
+
+
 def parse_request(spec: str) -> Request:
-    """Parse the CLI shorthand into a :class:`Request`."""
-    tokens = shlex.split(spec)
+    """Parse the CLI shorthand into a :class:`Request`.
+
+    Raises :class:`RequestSpecError` rather than guessing: an empty spec (an
+    unset variable in a CI script) or ``GET users`` used to be simulated as
+    ``GET /`` or as a path nginx answers with 400, and reported as routed.
+    """
+    if not spec.strip():
+        raise RequestSpecError("empty request; expected e.g. \"GET /path -H Host:example.com\"")
+    try:
+        tokens = shlex.split(spec)
+    except ValueError as exc:
+        raise RequestSpecError(f"cannot parse request {spec!r}: {exc}") from None
     method = "GET"
     uri = "/"
     headers: dict[str, str] = {}
@@ -76,8 +91,9 @@ def parse_request(spec: str) -> Request:
         tok = tokens[i]
         if tok in ("-H", "--header"):
             i += 1
-            if i < len(tokens):
-                _add_header(headers, tokens[i])
+            if i >= len(tokens):
+                raise RequestSpecError("-H needs a header, e.g. -H Host:example.com")
+            _add_header(headers, tokens[i])
         elif tok.startswith("-H") and len(tok) > 2:
             _add_header(headers, tok[2:])
         elif tok in ("--https",):
@@ -90,8 +106,9 @@ def parse_request(spec: str) -> Request:
                 method = tokens[i].upper()
         elif tok in ("--port",):
             i += 1
-            if i < len(tokens):
-                port = int(tokens[i])
+            if i >= len(tokens) or not tokens[i].isdigit() or not 1 <= int(tokens[i]) <= 65535:
+                raise RequestSpecError("--port needs a number from 1 to 65535")
+            port = int(tokens[i])
         else:
             positional.append(tok)
         i += 1
@@ -103,6 +120,12 @@ def parse_request(spec: str) -> Request:
         else:
             uri = positional[0]
 
+    if not (uri.startswith("/") or uri.lower().startswith(("http://", "https://"))):
+        raise RequestSpecError(
+            f"request target {uri!r} must start with / (or be an absolute "
+            "http:// URL); nginx answers anything else with 400")
+    if not re.fullmatch(r"[A-Z_]+", method):
+        raise RequestSpecError(f"invalid method {method!r}")
     if port is None:
         port = 443 if scheme == "https" else 80
     return Request(method=method, uri=uri, headers=headers, scheme=scheme, port=port)
@@ -110,6 +133,6 @@ def parse_request(spec: str) -> Request:
 
 def _add_header(headers: dict[str, str], raw: str) -> None:
     if ":" not in raw:
-        return
+        raise RequestSpecError(f"header {raw!r} has no ':'; expected Name:value")
     name, _, value = raw.partition(":")
     headers[name.strip()] = value.strip()

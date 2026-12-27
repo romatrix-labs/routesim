@@ -12,6 +12,8 @@ candidate is verified against the real pattern before we trust it.
 from __future__ import annotations
 
 import re
+
+from ..config.pcre import PcreError, compile_pcre
 from typing import Optional
 
 
@@ -28,13 +30,52 @@ def synthesize(pattern: str) -> Optional[str]:
         return None
     # Verify against the *original* pattern (with anchors) using search.
     try:
-        if re.search(pattern, out):
+        rx = compile_pcre(pattern)
+        if rx.search(out):
             return out
-        if re.search(pattern, "/" + out):
+        if rx.search("/" + out):
             return "/" + out
-    except re.error:
+    except PcreError:
         return None
     return None
+
+
+def synthesize_all(pattern: str, limit: int = 32) -> list[str]:
+    """Strings matching `pattern`, one for each alternative it offers.
+
+    `synthesize` always takes the first branch, so for `^/(a|b|admin)` it says
+    nothing about `/admin`. Here each group is varied in turn while the others
+    keep their first branch; every result is checked against its own variant.
+    """
+    bodies = [pattern]
+    anchored = pattern[1:] if pattern.startswith("^") else pattern
+    try:
+        top = _split_top_alt(anchored)
+        if len(top) > 1:
+            bodies += [("^" if pattern.startswith("^") else "") + t for t in top]
+        else:
+            i = 0
+            while i < len(pattern) and len(bodies) < limit:
+                if pattern[i] == "\\":
+                    i += 2
+                    continue
+                if pattern[i] == "(":
+                    j = _matching_paren(pattern, i)
+                    inner = pattern[i + 1:j]
+                    if not re.match(r"^\?(?:[=!]|<[=!])", inner):
+                        inner = re.sub(r"^\?(?::|P?<[^>]+>)", "", inner)
+                        for alt in _split_top_alt(inner)[1:]:
+                            alt = alt[:-1] if alt.endswith("$") else alt
+                            bodies.append(pattern[:i] + "(" + alt + ")" + pattern[j + 1:])
+                i += 1
+    except _Unsupported:
+        pass
+    out = []
+    for body in bodies[:limit]:
+        sample = synthesize(body)
+        if sample is not None and sample not in out:
+            out.append(sample)
+    return out
 
 
 class _Unsupported(Exception):

@@ -36,6 +36,7 @@ from ..audit.sampler import synthesize
 from ..audit.shadow import _ideal_paths, _leak_path
 from ..config.model import Config, LocationKind, Location, Server
 from .behaviour import _server_key, location_id
+from .rules import changed_rules, rule_paths, rules
 
 # Paths every config should agree about regardless of what it declares.
 _GENERIC = ("/", "/index.html", "/health", "/favicon.ico", "/a/b/c")
@@ -149,6 +150,25 @@ def build_corpus(configs, limit: int = 4000) -> list:
     schemes = _schemes(configs)
     paths = _union_paths(configs)
 
+    # What actually changed goes first. Without this, a large config filled
+    # the request limit with probes for untouched locations and a real
+    # divergence further down was never tried: a 20,000-location config with
+    # one edited block reported "no divergences" and exited 0.
+    if len(configs) == 2:
+        for path in rule_paths([r for side in changed_rules(*configs) for r in side]):
+            for port in ports:
+                for host in hosts or ["localhost"]:
+                    if not add(path, host, port):
+                        return out
+        changed = _changed_targets(*configs)
+        if changed:
+            c_hosts, c_paths = changed
+            for port in ports:
+                for host in sorted(c_hosts) or hosts or ["localhost"]:
+                    for path in c_paths:
+                        if not add(path, host, port):
+                            return out
+
     for port in ports:
         for host in hosts or ["localhost"]:
             for path in paths:
@@ -163,23 +183,89 @@ def build_corpus(configs, limit: int = 4000) -> list:
     return out
 
 
+def _signature(node) -> object:
+    """A location or directive, minus line numbers: what it does, not where."""
+    if isinstance(node, Location):
+        return (node.kind.value, node.pattern,
+                tuple(_signature(d) for d in node.directives),
+                tuple(_signature(c) for c in node.children))
+    if isinstance(node, dict):
+        return (node.get("directive"), tuple(node.get("args", [])),
+                tuple(_signature(c) for c in node.get("block", []) or []))
+    return node
+
+
+def _server_signatures(config: Config) -> dict:
+    out: dict = {}
+    for server in config.servers:
+        key = _server_key(server, config)
+        out.setdefault(key, (server, {}, tuple(_signature(d) for d in server.directives)))
+        locs = out[key][1]
+        for loc in server.locations:
+            locs.setdefault(location_id(loc), (loc, _signature(loc)))
+    return out
+
+
+def _changed_targets(before: Config, after: Config):
+    """Hosts and paths aimed at the locations that differ between two configs.
+
+    Returns None when the difference is global (maps, upstreams, http-level
+    directives): then every location is affected and no ordering helps.
+    """
+    if (_signature_list(before.http_directives) != _signature_list(after.http_directives)
+            or before.maps != after.maps or before.upstreams != after.upstreams):
+        return None
+    sig_b, sig_a = _server_signatures(before), _server_signatures(after)
+    hosts: set = set()
+    paths: list = []
+    for key in set(sig_b) | set(sig_a):
+        sb, sa = sig_b.get(key), sig_a.get(key)
+        servers = [x[0] for x in (sb, sa) if x]
+        whole = sb is None or sa is None or sb[2] != sa[2]
+        locs_b = sb[1] if sb else {}
+        locs_a = sa[1] if sa else {}
+        hit = False
+        for lid in set(locs_b) | set(locs_a):
+            lb, la = locs_b.get(lid), locs_a.get(lid)
+            if whole or lb is None or la is None or lb[1] != la[1]:
+                for loc in _with_children(
+                        {id(x[0]): x[0] for x in (lb, la) if x}.values()):
+                    paths.extend(_ideal_paths(loc))
+                    paths.extend(_boundary_paths(loc))
+                    paths.extend(_regime_paths(loc))
+                hit = True
+        if hit or whole:
+            for server in servers:
+                hosts.update(_hosts_for(server))
+    seen: set = set()
+    unique = [p for p in paths if p and p.startswith("/") and not (p in seen or seen.add(p))]
+    return (hosts, unique) if unique else None
+
+
+def _signature_list(nodes) -> tuple:
+    return tuple(_signature(n) for n in nodes)
+
+
 def _union_paths(configs) -> list:
     """Structural enumeration + boundary fuzzing + adversarial targeting, over
     every location in every config."""
     paths: list = []
     for config in configs:
         for server in config.servers:
-            for loc in server.locations:
+            # computed once per server: rescanning every location for regexes
+            # inside the loop made this quadratic (20,000 locations: 90 s)
+            regexes = [o for o in server.locations if o.kind.is_regex and o.regex is not None]
+            for loc in _with_children(server.locations):
                 paths.extend(_ideal_paths(loc))
                 paths.extend(_boundary_paths(loc))
                 paths.extend(_regime_paths(loc))
                 # a prefix location that leaks into a regex one elsewhere
                 if loc.kind is LocationKind.PREFIX:
-                    for other in server.locations:
-                        if other.kind.is_regex and other.regex is not None:
-                            leak = _leak_path(loc.pattern, other)
-                            if leak:
-                                paths.append(leak)
+                    for other in regexes:
+                        leak = _leak_path(loc.pattern, other)
+                        if leak:
+                            paths.append(leak)
+        paths.extend(rule_paths(rules(config)))
     seen: set = set()
     unique = []
     for p in paths:
@@ -187,6 +273,15 @@ def _union_paths(configs) -> list:
             seen.add(p)
             unique.append(p)
     return unique
+
+
+def _with_children(locations) -> list:
+    """Locations and everything nested in them; a nested block is a route too."""
+    out: list = []
+    for loc in locations:
+        out.append(loc)
+        out.extend(_with_children(loc.children))
+    return out
 
 
 def _boundary_paths(loc: Location) -> list:

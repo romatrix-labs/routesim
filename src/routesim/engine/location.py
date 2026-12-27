@@ -85,42 +85,71 @@ def find_named(locations: list[Location], name: str):
     return None
 
 
+class _LevelIndex:
+    """Per-level lookup tables, so one match costs O(len(path)), not O(#locations).
+
+    ``audit`` matches a probe for every location, so a linear scan made it
+    quadratic: 4,000 locations took 13 s and 20,000 never finished. Patterns
+    are looked up by every prefix of the path instead.
+    """
+
+    __slots__ = ("owner", "size", "exact", "prefix", "order", "regex")
+
+    def __init__(self, locations: list[Location]) -> None:
+        self.owner = locations
+        self.size = len(locations)
+        self.exact: dict[str, Location] = {}
+        self.prefix: dict[str, Location] = {}
+        self.order: dict[int, int] = {}
+        self.regex: list[Location] = []
+        for i, loc in enumerate(locations):
+            self.order[id(loc)] = i
+            if loc.kind is LocationKind.EXACT:
+                self.exact.setdefault(loc.pattern, loc)       # first one wins
+            elif loc.kind in (LocationKind.PREFIX, LocationKind.PREFIX_PRIORITY):
+                self.prefix.setdefault(loc.pattern, loc)
+            elif loc.kind.is_regex and loc.regex is not None:
+                self.regex.append(loc)
+
+
+_INDEX_CACHE: dict[int, _LevelIndex] = {}
+_INDEX_CACHE_MAX = 512
+
+
+def _index_for(locations: list[Location]) -> _LevelIndex:
+    idx = _INDEX_CACHE.get(id(locations))
+    if idx is None or idx.owner is not locations or idx.size != len(locations):
+        if len(_INDEX_CACHE) >= _INDEX_CACHE_MAX:
+            _INDEX_CACHE.clear()
+        idx = _INDEX_CACHE[id(locations)] = _LevelIndex(locations)
+    return idx
+
+
 def _match_level(locations: list[Location], path: str) -> LocationMatch:
     # Named locations are never candidates for a URI match -- nginx reaches
-    # them only through error_page / try_files fallback.
-    locations = [loc for loc in locations if not loc.kind.is_named]
+    # them only through error_page / try_files fallback. They are simply never
+    # put in the index.
+    idx = _index_for(locations)
 
     # 1. Exact match short-circuits everything.
-    for loc in locations:
-        if loc.kind is LocationKind.EXACT and loc.pattern == path:
-            return LocationMatch(location=loc, rule=MatchRule.EXACT, chain=[loc])
+    loc = idx.exact.get(path)
+    if loc is not None:
+        return LocationMatch(location=loc, rule=MatchRule.EXACT, chain=[loc])
 
     # 2. Longest matching prefix (^~ and plain prefixes compete together).
     #    A proxy location `X/` also matches the slashless `X` (auto_redirect),
     #    but only as a *fallback*: its effective length is len(X)-1 and it loses
     #    ties to a direct location that matches the same path (e.g. a real
     #    `location /v1` beats auto_redirecting to `location /v1/`).
-    best_prefix: Optional[Location] = None
-    best_len = -1
-    best_autoredir_rank = 0   # 0 = direct match preferred, 1 = auto_redirect
+    prefix_matches = [idx.prefix[path[:n]] for n in range(len(path) + 1)
+                      if path[:n] in idx.prefix]
+    best_prefix: Optional[Location] = prefix_matches[-1] if prefix_matches else None
     best_autoredir = False
-    prefix_matches: list[Location] = []
-    for loc in locations:
-        if loc.kind not in (LocationKind.PREFIX, LocationKind.PREFIX_PRIORITY):
-            continue
-        if path.startswith(loc.pattern):
-            cand_len, rank = len(loc.pattern), 0
-            prefix_matches.append(loc)
-        elif (loc.pattern.endswith("/") and loc.has_upstream_handler
-              and path == loc.pattern[:-1]):
-            cand_len, rank = len(loc.pattern) - 1, 1
-        else:
-            continue
-        if cand_len > best_len or (cand_len == best_len and rank < best_autoredir_rank):
-            best_len = cand_len
-            best_prefix = loc
-            best_autoredir_rank = rank
-            best_autoredir = rank == 1
+    if best_prefix is None or len(best_prefix.pattern) < len(path):
+        slashed = idx.prefix.get(path + "/")
+        if slashed is not None and slashed.has_upstream_handler:
+            best_prefix, best_autoredir = slashed, True
+    prefix_matches.sort(key=lambda l: idx.order[id(l)])
 
     also = [l for l in prefix_matches if l is not best_prefix]
 
@@ -146,17 +175,16 @@ def _match_level(locations: list[Location], path: str) -> LocationMatch:
         )
 
     # 4. Regex locations, in source order; first match wins.
-    for loc in locations:
-        if loc.kind.is_regex and loc.regex is not None:
-            m = loc.regex.search(path)
-            if m:
-                return LocationMatch(
-                    location=loc,
-                    rule=MatchRule.REGEX,
-                    chain=[loc],
-                    regex_captures=m,
-                    also_matched=[best_prefix] if best_prefix else [],
-                )
+    for loc in idx.regex:
+        m = loc.regex.search(path)
+        if m:
+            return LocationMatch(
+                location=loc,
+                rule=MatchRule.REGEX,
+                chain=[loc],
+                regex_captures=m,
+                also_matched=[best_prefix] if best_prefix else [],
+            )
 
     # 5. Fall back to the longest prefix.
     if best_prefix is not None:

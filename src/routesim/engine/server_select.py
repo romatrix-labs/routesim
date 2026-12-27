@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional
 
+from ..config.pcre import PcreError, compile_pcre
 from ..config.model import Config, Server
 from .request import Request
 
@@ -49,19 +50,65 @@ class ServerMatch:
     captures: Optional[re.Match] = None
 
 
+class _PortIndex:
+    """Servers on one port, with exact names hashed the way nginx hashes them.
+
+    A linear scan of every server for every request made large configs slow
+    (5,000 virtual servers: 26 s for one ``equiv``). Exact names outrank every
+    other kind, so a hash hit settles the match; only servers with wildcard,
+    regex or no names still need scanning.
+    """
+
+    __slots__ = ("candidates", "default", "exact", "inexact")
+
+    def __init__(self, config: Config, port: int) -> None:
+        self.candidates = config.servers_on_port(port)
+        self.default = _default_server(self.candidates, port) if self.candidates else None
+        self.exact: dict[str, tuple] = {}
+        self.inexact: list[Server] = []
+        for server in self.candidates:
+            needs_scan = False
+            for name in server.server_names:
+                if _is_exact_name(name):
+                    self.exact.setdefault(name.lower(), (server, name))  # first wins
+                else:
+                    needs_scan = True
+            if needs_scan:
+                self.inexact.append(server)
+
+
+def _is_exact_name(name: str) -> bool:
+    return not (name.startswith(("~", "*.", ".")) or name.endswith(".*"))
+
+
+def _port_index(config: Config, port: int) -> _PortIndex:
+    cache = config.__dict__.setdefault("_server_index", {})
+    key = (port, len(config.servers))
+    idx = cache.get(key)
+    if idx is None:
+        idx = cache[key] = _PortIndex(config, port)
+    return idx
+
+
 def select_server(config: Config, request: Request) -> ServerMatch:
-    candidates = config.servers_on_port(request.port)
+    idx = _port_index(config, request.port)
+    candidates = idx.candidates
     if not candidates:
         return ServerMatch(server=None, reason=f"no server listens on :{request.port}")
 
-    default = _default_server(candidates, request.port)
+    default = idx.default
     host = request.host
+
+    hit = idx.exact.get(host)
+    if hit is not None:
+        return ServerMatch(server=hit[0], reason=_reason(NamePriority.EXACT, hit[1]),
+                           matched_name=hit[1])
 
     best_priority = NamePriority.NONE
     best_len = -1
     best: Optional[ServerMatch] = None
 
-    for server in candidates:
+    for server in idx.inexact:
         match = _match_names(server, host)
         if match is None:
             continue
@@ -116,13 +163,13 @@ def _classify(name: str, host: str):
 
     if name.startswith("~"):
         pattern = name[1:]
-        flags = 0
+        icase = False
         if pattern.startswith("*"):  # `~*` case-insensitive form
-            flags = re.IGNORECASE
+            icase = True
             pattern = pattern[1:]
         try:
-            m = re.search(pattern, host)
-        except re.error:
+            m = compile_pcre(pattern, icase).search(host)
+        except PcreError:
             return None
         return (NamePriority.REGEX, len(pattern), m) if m else None
 
